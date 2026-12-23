@@ -39,6 +39,21 @@ def _effective_departure(facts: dict[str, str]) -> tuple[str | None, str]:
     return None, "unknown"
 
 
+def _departure_delay_minutes(facts: dict[str, str]) -> int | None:
+    """Derive the departure delay from the times in `facts` (negative when leaving early).
+
+    None means unknown: either there is no scheduled departure to compare against, or the flight
+    is reported "Delayed" without any new time, where 0 would wrongly claim it is on time.
+    """
+    scheduled = facts.get("scheduled_departure")
+    effective, kind = _effective_departure(facts)
+    if not scheduled or not effective:
+        return None
+    if kind == "scheduled" and facts.get("has_status") == "Delayed":
+        return None
+    return round((parse_ts(effective) - parse_ts(scheduled)).total_seconds() / 60)
+
+
 def _classify_layover(minutes: float | None) -> str:
     if minutes is None:
         return "UNKNOWN"
@@ -135,24 +150,32 @@ class TemporalFlightAnalytics:
                     "scheduled_arrival": facts.get("scheduled_arrival"),
                     "estimated_arrival": facts.get("estimated_arrival"),
                     "actual_arrival": facts.get("actual_arrival"),
-                    "delay_minutes": (
-                        int(facts["delay_minutes"])
-                        if facts.get("delay_minutes") and facts["delay_minutes"].isdigit()
-                        else None
-                    ),
+                    "delay_minutes": _departure_delay_minutes(facts),
                     "delay_reason": facts.get("delay_reason"),
                     "revisions_recorded": changes_count,
                 }
             )
         return summaries
 
-    def flight_dossier(self, flight_id: str) -> dict[str, Any]:
-        """Return full current state, temporal timeline, and causal aircraft rotation chain."""
+    def flight_dossier(
+        self,
+        flight_id: str,
+        *,
+        valid_at: str | None = None,
+        known_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Return full current state, temporal timeline, and causal aircraft rotation chain.
+
+        `valid_at` / `known_at` select the moment for facts and delays (default: current truth).
+        The history sections always cover the whole timeline.
+        """
         entity = self.store.get_entity(flight_id)
         if not entity:
             return {"error": f"Flight '{flight_id}' not found"}
 
-        current_edges = self.store.query_current(subject_id=flight_id)
+        current_edges = self._query_edges_at(
+            valid_at=valid_at, known_at=known_at, subject_id=flight_id
+        )
         current_facts = _edges_to_fact_map(current_edges)
         full_timeline = self.store.query_timeline(flight_id, include_superseded=True)
 
@@ -189,14 +212,16 @@ class TemporalFlightAnalytics:
                     continue
                 seen_other.add(oe.subject_id)
                 other_facts = _edges_to_fact_map(
-                    self.store.query_current(subject_id=oe.subject_id)
+                    self._query_edges_at(
+                        valid_at=valid_at, known_at=known_at, subject_id=oe.subject_id
+                    )
                 )
                 causal_chain.append(
                     {
                         "shared_aircraft": ac_id.replace("Aircraft:", ""),
                         "related_flight_id": oe.subject_id,
                         "status": other_facts.get("has_status"),
-                        "delay_minutes": other_facts.get("delay_minutes"),
+                        "delay_minutes": _departure_delay_minutes(other_facts),
                         "delay_reason": other_facts.get("delay_reason"),
                         "route": (
                             f"{other_facts.get('departs_from', '?').replace('Airport:', '')}"
@@ -225,6 +250,7 @@ class TemporalFlightAnalytics:
         return {
             "flight": asdict(entity),
             "current_facts": current_facts,
+            "delay_minutes": _departure_delay_minutes(current_facts),
             "history_by_predicate": history_by_predicate,
             "causal_aircraft_chain": causal_chain,
             "retroactive_corrections": retroactive_corrections,

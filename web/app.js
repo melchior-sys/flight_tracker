@@ -25,6 +25,10 @@ async function api(path, options = {}) {
   return data;
 }
 
+function formatDelay(minutes) {
+  return `${minutes > 0 ? "+" : ""}${minutes}m`;
+}
+
 function currentQueryUrl() {
   if (state.mode === "current" || state.markers.length === 0) return "/api/graph";
   const v = state.markers[state.validIndex];
@@ -125,7 +129,7 @@ function renderFlights(flights) {
           <td>${f.aircraft || "—"}</td>
           <td>${[f.departure_terminal, f.departure_gate].filter(Boolean).join(" / ") || "—"}</td>
           <td style="font-family:monospace;font-size:0.76rem;">${depStr || "—"}</td>
-          <td>${f.delay_minutes != null ? `+${f.delay_minutes}m` : "—"}</td>
+          <td>${f.delay_minutes != null ? formatDelay(f.delay_minutes) : "—"}</td>
           <td>${f.revisions_recorded}</td>
         </tr>`;
     })
@@ -278,7 +282,7 @@ async function loadDossier(flightId) {
     ? data.causal_aircraft_chain
         .map(
           (c) =>
-            `<div class="timeline-item">Shared Aircraft <strong>${c.shared_aircraft}</strong> ← <strong>${c.related_flight_id.replace("Flight:", "")}</strong> (${c.route})<br/><span style="color:#fbbf24;">Status: ${c.status || "?"} ${c.delay_minutes ? `+${c.delay_minutes}m` : ""} ${c.delay_reason ? "— " + c.delay_reason : ""}</span></div>`
+            `<div class="timeline-item">Shared Aircraft <strong>${c.shared_aircraft}</strong> ← <strong>${c.related_flight_id.replace("Flight:", "")}</strong> (${c.route})<br/><span style="color:#fbbf24;">Status: ${c.status || "?"} ${c.delay_minutes ? formatDelay(c.delay_minutes) : ""} ${c.delay_reason ? "— " + c.delay_reason : ""}</span></div>`
         )
         .join("")
     : `<div style="color:#8ea1c7;">No shared inbound aircraft rotation detected yet.</div>`;

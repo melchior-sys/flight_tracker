@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from flight_tkg.graph.store import BiTemporalGraphStore
-from flight_tkg.models import TelemetryPoint
+from flight_tkg.models import INFINITY_TS, TelemetryPoint
 
 
 class TestBiTemporalGraphStore(unittest.TestCase):
@@ -97,6 +97,42 @@ class TestBiTemporalGraphStore(unittest.TestCase):
             predicate="has_status",
         )
         self.assertEqual([e.value_text for e in reality_now], ["Airborne"])
+
+    def test_close_fact_ends_belief_without_deleting_or_replacing(self) -> None:
+        flight = "Flight:AI101-2026-12-24"
+        ep1 = self.store.record_episode("ops", "Assigned A1", recorded_at="2026-12-24T06:00:00Z")
+        ep2 = self.store.record_episode("ops", "A1 withdrawn", recorded_at="2026-12-24T08:10:00Z")
+        original = self.store.assert_fact(
+            flight, "departs_from_gate", ep1.id, object_id="Gate:DEL-A1",
+            valid_from="2026-12-24T06:00:00Z", recorded_at="2026-12-24T06:00:00Z",
+        )["edge"]
+
+        self.assertTrue(
+            self.store.close_fact(
+                original, ep2.id,
+                valid_to="2026-12-24T08:00:00Z", recorded_at="2026-12-24T08:10:00Z",
+            )
+        )
+
+        rows = self.store.query_timeline(flight, "departs_from_gate", include_superseded=True)
+        self.assertEqual(
+            [(r.valid_from, r.valid_to, r.recorded_at, r.superseded_at) for r in rows],
+            [
+                ("2026-12-24T06:00:00Z", INFINITY_TS, "2026-12-24T06:00:00Z", "2026-12-24T08:10:00Z"),
+                ("2026-12-24T06:00:00Z", "2026-12-24T08:00:00Z", "2026-12-24T08:10:00Z", INFINITY_TS),
+            ],
+        )
+        self.assertEqual(rows[1].episode_id, ep1.id)
+        self.assertEqual(rows[1].metadata["closed_by_episode"], ep2.id)
+
+        # Closing a row that already ended, or is no longer believed, changes nothing
+        for edge in (rows[0], rows[1]):
+            self.assertFalse(
+                self.store.close_fact(edge, ep2.id, valid_to="2026-12-24T08:00:00Z")
+            )
+        self.assertEqual(
+            len(self.store.query_timeline(flight, "departs_from_gate", include_superseded=True)), 2
+        )
 
     def test_telemetry_ttl_pruning(self) -> None:
         self.store.record_telemetry(

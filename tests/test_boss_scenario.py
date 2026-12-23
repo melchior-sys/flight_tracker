@@ -9,6 +9,7 @@ import unittest
 
 from flight_tkg.graph.store import BiTemporalGraphStore
 from flight_tkg.ingest.detector import StateChangeDetector
+from flight_tkg.models import INFINITY_TS
 from flight_tkg.queries.analytics import TemporalFlightAnalytics
 
 EVENT_1 = """Booking Ref: K8P4MZ
@@ -91,11 +92,24 @@ class TestBossThreeEventScenario(unittest.TestCase):
         self.assertEqual(after[0]["outbound_flight"], "Flight:AI509-2026-12-26")
 
     def test_no_old_rows_deleted_or_overwritten(self) -> None:
-        for pred in ("departs_from_gate", "estimated_departure", "estimated_arrival"):
+        # Gate A4 -> B12: original belief + closed remnant + replacement
+        gate_rows = self.store.query_timeline(
+            "Flight:6E2045-2026-12-26", "departs_from_gate", include_superseded=True
+        )
+        self.assertEqual(len(gate_rows), 3)
+
+        # Event 3 gives the first real estimate; the booked schedule stays open beside it
+        for pred, value in (
+            ("scheduled_departure", "2026-12-26T01:45:00Z"),
+            ("scheduled_arrival", "2026-12-26T04:35:00Z"),
+            ("estimated_departure", "2026-12-26T02:55:00Z"),
+            ("estimated_arrival", "2026-12-26T05:45:00Z"),
+        ):
             rows = self.store.query_timeline(
                 "Flight:6E2045-2026-12-26", pred, include_superseded=True
             )
-            self.assertEqual(len(rows), 3, msg=f"Expected 3 bi-temporal rows for {pred}")
+            self.assertEqual([r.value_text for r in rows], [value], msg=pred)
+            self.assertEqual(rows[0].valid_to, INFINITY_TS, msg=pred)
 
 
 if __name__ == "__main__":

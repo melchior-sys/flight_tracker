@@ -7,7 +7,13 @@ from typing import Any
 from flight_tkg.graph.store import BiTemporalGraphStore
 from flight_tkg.ingest.reference_data import AIRLINES, AIRPORTS, flight_number_to_callsign
 from flight_tkg.ingest.ticket_parser import ParsedTicket, parse_ticket_text
-from flight_tkg.models import FlightSnapshot, TelemetryPoint, normalize_ts, utc_now_iso
+from flight_tkg.models import (
+    FlightSnapshot,
+    TelemetryPoint,
+    TemporalEdge,
+    normalize_ts,
+    utc_now_iso,
+)
 
 
 class StateChangeDetector:
@@ -40,6 +46,28 @@ class StateChangeDetector:
             metadata={"iata": c, "icao": info.get("icao", c)},
         )
         return entity_id
+
+    def _close_arrival_places(
+        self,
+        flight_id: str,
+        old_airports: set[str],
+        *,
+        episode_id: str,
+        valid_to: str,
+        recorded_at: str,
+    ) -> list[TemporalEdge]:
+        """End terminal/gate facts at airports the flight no longer arrives at; return those ended."""
+        closed: list[TemporalEdge] = []
+        for predicate in ("arrives_at_terminal", "arrives_at_gate"):
+            for edge in self.store.query_timeline(flight_id, predicate):
+                place = self.store.get_entity(edge.object_id) if edge.object_id else None
+                if place is None or place.metadata.get("airport") not in old_airports:
+                    continue
+                if self.store.close_fact(
+                    edge, episode_id, valid_to=valid_to, recorded_at=recorded_at
+                ):
+                    closed.append(edge)
+        return closed
 
     def ingest_snapshot(self, snap: FlightSnapshot, episode_id: str | None = None) -> dict[str, Any]:
         """Ingest one FlightSnapshot into the bi-temporal graph and report all changes."""
@@ -86,13 +114,25 @@ class StateChangeDetector:
         changes: list[dict[str, Any]] = []
         superseded: list[dict[str, Any]] = []
 
+        def _log_superseded(edges: list[TemporalEdge]) -> None:
+            for old in edges:
+                superseded.append(
+                    {
+                        "subject": old.subject_id,
+                        "predicate": old.predicate,
+                        "previous_target": old.display_target,
+                        "previous_valid_from": old.valid_from,
+                        "superseded_at": recorded_at,
+                    }
+                )
+
         def _assert(
             predicate: str,
             *,
             object_id: str | None = None,
             value_text: str | None = None,
             exclusive: bool | None = None,
-        ) -> None:
+        ) -> list[TemporalEdge]:
             res = self.store.assert_fact(
                 subject_id=flight_id,
                 predicate=predicate,
@@ -113,16 +153,8 @@ class StateChangeDetector:
                         "recorded_at": recorded_at,
                     }
                 )
-                for old in res["superseded_edges"]:
-                    superseded.append(
-                        {
-                            "subject": old.subject_id,
-                            "predicate": old.predicate,
-                            "previous_target": old.display_target,
-                            "previous_valid_from": old.valid_from,
-                            "superseded_at": recorded_at,
-                        }
-                    )
+                _log_superseded(res["superseded_edges"])
+            return res["superseded_edges"]
 
         if snap.airline_code:
             airline_id = self._ensure_airline(snap.airline_code, snap.airline_name)
@@ -133,12 +165,27 @@ class StateChangeDetector:
             _assert("departs_from", object_id=orig_id)
 
         if snap.diverted_to:
-            div_id = self._ensure_airport(snap.diverted_to)
-            _assert("diverted_to", object_id=div_id)
-            _assert("arrives_at", object_id=div_id)
-        elif snap.destination:
-            dest_id = self._ensure_airport(snap.destination)
-            _assert("arrives_at", object_id=dest_id)
+            _assert("diverted_to", object_id=self._ensure_airport(snap.diverted_to))
+
+        arrival_airport = snap.diverted_to or snap.destination
+        if arrival_airport:
+            arrival_id = self._ensure_airport(arrival_airport)
+            replaced = _assert("arrives_at", object_id=arrival_id)
+            old_airports = {
+                e.object_id.removeprefix("Airport:")
+                for e in replaced
+                if e.object_id and e.object_id != arrival_id
+            }
+            if old_airports:
+                _log_superseded(
+                    self._close_arrival_places(
+                        flight_id,
+                        old_airports,
+                        episode_id=episode_id,
+                        valid_to=valid_from,
+                        recorded_at=recorded_at,
+                    )
+                )
 
         if snap.status:
             _assert("has_status", value_text=snap.status)
@@ -168,7 +215,7 @@ class StateChangeDetector:
             _assert("departs_from_terminal", object_id=term_id)
 
         if snap.arrival_terminal:
-            airport_prefix = snap.destination.upper() if snap.destination else "UNK"
+            airport_prefix = arrival_airport.upper() if arrival_airport else "UNK"
             term_id = f"Terminal:{airport_prefix}-{snap.arrival_terminal}"
             self.store.upsert_entity(
                 entity_id=term_id,
@@ -192,7 +239,7 @@ class StateChangeDetector:
             _assert("departs_from_gate", object_id=gate_id)
 
         if snap.arrival_gate:
-            airport_prefix = snap.destination.upper() if snap.destination else "UNK"
+            airport_prefix = arrival_airport.upper() if arrival_airport else "UNK"
             gate_id = f"Gate:{airport_prefix}-{snap.arrival_gate}"
             self.store.upsert_entity(
                 entity_id=gate_id,
@@ -215,8 +262,6 @@ class StateChangeDetector:
             _assert("actual_departure", value_text=normalize_ts(snap.actual_departure))
         if snap.actual_arrival:
             _assert("actual_arrival", value_text=normalize_ts(snap.actual_arrival))
-        if snap.delay_minutes is not None:
-            _assert("delay_minutes", value_text=str(snap.delay_minutes))
         if snap.delay_reason:
             _assert("delay_reason", value_text=snap.delay_reason)
         if snap.seat:

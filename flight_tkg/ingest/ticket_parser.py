@@ -140,7 +140,6 @@ class ParsedLeg:
             actual_departure=self.actual_departure,
             actual_arrival=self.actual_arrival,
             diverted_to=self.diverted_to,
-            delay_minutes=self.delay_minutes,
             delay_reason=self.delay_reason,
             seat=self.seat,
             cabin_class=self.cabin_class,
@@ -463,6 +462,28 @@ def _extract_gates(chunk: str) -> tuple[str | None, str | None]:
     return dep_gate, arr_gate
 
 
+def _extract_terminals(chunk: str) -> list[str]:
+    matches = re.findall(
+        r"\b(?:Terminal|Term\.?)\s*([A-Z0-9]{1,3})\b|\b(T[1-5][A-Z]?)\b",
+        chunk,
+        re.IGNORECASE,
+    )
+    return [f"T{(named or short).upper().lstrip('T')}" for named, short in matches]
+
+
+def _split_at_diversion(chunk: str, diversion: re.Match[str]) -> tuple[str, str]:
+    """Split an alert into (text about the original route, text about the diversion airport).
+
+    The diversion part runs from "diverted to XXX" up to the next airport code named.
+    """
+    end = len(chunk)
+    for m in re.compile(r"\b[A-Z]{3}\b").finditer(chunk, diversion.end()):
+        if m.group(0) in AIRPORTS and m.group(0) not in IATA_STOPWORDS:
+            end = m.start()
+            break
+    return chunk[: diversion.start()] + " " + chunk[end:], chunk[diversion.end() : end]
+
+
 def parse_ticket_text(
     raw_text: str,
     reference_date: str | None = None,
@@ -691,7 +712,6 @@ def parse_ticket_text(
                     est_dep = dep_utc
                 else:
                     sched_dep = dep_utc
-                    est_dep = dep_utc
 
         if arr_time_tuple is not None:
             h2, m2, tz2, raw2 = arr_time_tuple
@@ -727,22 +747,20 @@ def parse_ticket_text(
                     est_arr = arr_utc
                 else:
                     sched_arr = arr_utc
-                    est_arr = arr_utc
 
-        # Terminals
-        terminals = re.findall(
-            r"\b(?:Terminal|Term\.?)\s*([A-Z0-9]{1,3})\b|\b(T[1-5][A-Z]?)\b",
-            chunk,
-            re.IGNORECASE,
-        )
-        flat_terms = [
-            (t[0] or t[1]).upper().lstrip("T") for t in terminals if (t[0] or t[1])
-        ]
-        dep_term = f"T{flat_terms[0]}" if len(flat_terms) >= 1 else None
-        arr_term = f"T{flat_terms[1]}" if len(flat_terms) >= 2 else None
-
-        # Gates (handles both "Gate B12" and "gate reassigned from B12 to C07")
-        dep_gate, arr_gate = _extract_gates(chunk)
+        # Terminals & gates (gates handle both "Gate B12" and "gate reassigned from B12 to C07")
+        if m_div and diverted_to:
+            # The arrival side is now the diversion airport, so only text about it counts
+            route_text, diversion_text = _split_at_diversion(chunk, m_div)
+            dep_term = next(iter(_extract_terminals(route_text)), None)
+            arr_term = next(iter(_extract_terminals(diversion_text)), None)
+            dep_gate, _ = _extract_gates(route_text)
+            arr_gate, _ = _extract_gates(diversion_text)
+        else:
+            terminals = _extract_terminals(chunk)
+            dep_term = terminals[0] if len(terminals) >= 1 else None
+            arr_term = terminals[1] if len(terminals) >= 2 else None
+            dep_gate, arr_gate = _extract_gates(chunk)
 
         # Seat
         m_seat = re.search(r"\bSeat\s*[:#\-]?\s*(\d{1,2}[A-K])\b", chunk, re.IGNORECASE)
