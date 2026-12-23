@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flight Tracker — Bi-Temporal Knowledge Graph</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1>Flight Tracker TKG</h1>
+        <p class="subtitle">Bi-Temporal Knowledge Graph + Live ADS-B Telemetry</p>
+      </div>
+    </div>
+    <div class="stats-bar" id="statsBar"></div>
+    <div class="actions">
+      <button id="btnSeedDemo" class="btn btn-primary">Seed Demo Scenario</button>
+      <button id="btnPollLive" class="btn btn-secondary">Poll Live ADS-B</button>
+      <button id="btnReset" class="btn btn-danger">Reset</button>
+    </div>
+  </header>
+
+  <section class="scrubber-panel">
+    <div class="scrubber-header">
+      <div class="mode-tabs">
+        <button class="tab active" data-mode="current">Current Truth</button>
+        <button class="tab" data-mode="reality">As-Of Reality (Valid Time)</button>
+        <button class="tab" data-mode="audit">As-Known-At Audit (Bi-Temporal)</button>
+      </div>
+      <div class="scrubber-readout" id="scrubberReadout">Mode: Current Truth (Latest Knowledge)</div>
+    </div>
+    <div class="sliders">
+      <div class="slider-group" id="validSliderGroup" hidden>
+        <label for="validSlider">Valid Time (Reality): <strong id="validLabel">—</strong></label>
+        <input type="range" id="validSlider" min="0" max="0" value="0" />
+      </div>
+      <div class="slider-group" id="knownSliderGroup" hidden>
+        <label for="knownSlider">Knowledge Time (System Belief): <strong id="knownLabel">—</strong></label>
+        <input type="range" id="knownSlider" min="0" max="0" value="0" />
+      </div>
+    </div>
+  </section>
+
+  <main class="grid">
+    <section class="card">
+      <div class="card-header">
+        <h2>Paste Ticket / Itinerary / Airline Update</h2>
+        <span class="badge">Auto-Extracts Flights, PNR, Routes &amp; Delays</span>
+      </div>
+      <textarea id="ticketInput" rows="7" placeholder="Paste any e-ticket confirmation, PNR itinerary, or airline delay SMS here...&#10;&#10;Example:&#10;PNR: AB12CD | Passenger: Alex Rao&#10;Flight 6E 2045 | 25 Dec 2026 | DEL -> BOM | 08:30 IST -> 10:45 IST | Terminal 3 | Gate A12 | Seat 14A"></textarea>
+      <div class="ingest-controls">
+        <input type="text" id="validFromInput" placeholder="Optional valid_from ISO (e.g. 2026-12-24T08:48:00Z)" />
+        <button id="btnIngest" class="btn btn-primary">Ingest into TKG</button>
+      </div>
+      <pre id="ingestResult" class="code-box" hidden></pre>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Connection &amp; Layover Risks</h2>
+        <span class="badge">Recalculated at Selected Time</span>
+      </div>
+      <div id="connectionsList" class="stack"></div>
+    </section>
+
+    <section class="card span-2">
+      <div class="card-header">
+        <h2>Live Route &amp; Telemetry Map</h2>
+        <span class="badge" id="mapBadge">OpenStreetMap / SVG</span>
+      </div>
+      <div id="mapContainer" class="map-box"></div>
+    </section>
+
+    <section class="card span-2">
+      <div class="card-header">
+        <h2>Bi-Temporal Knowledge Graph View</h2>
+        <span class="badge" id="graphBadge">0 nodes / 0 edges</span>
+      </div>
+      <svg id="graphSvg" class="graph-svg" viewBox="0 0 960 360"></svg>
+    </section>
+
+    <section class="card span-2">
+      <div class="card-header">
+        <h2>Tracked Flights (Click Any Flight for Full Temporal Dossier)</h2>
+      </div>
+      <div class="table-wrap">
+        <table id="flightsTable">
+          <thead>
+            <tr>
+              <th>Flight</th>
+              <th>Route</th>
+              <th>Status</th>
+              <th>Aircraft</th>
+              <th>Terminal / Gate</th>
+              <th>Departure (Sched / Est / Act)</th>
+              <th>Delay</th>
+              <th>Revisions</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card span-2" id="dossierCard" hidden>
+      <div class="card-header">
+        <h2 id="dossierTitle">Flight Temporal Dossier</h2>
+        <button id="btnCloseDossier" class="btn btn-secondary">Close</button>
+      </div>
+      <div id="dossierContent" class="dossier-grid"></div>
+    </section>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="/app.js"></script>
+</body>
+</html>

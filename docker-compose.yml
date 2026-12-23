@@ -1,0 +1,12 @@
+services:
+  flight-tkg:
+    build: .
+    container_name: flight-tracker-tkg
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
