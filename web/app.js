@@ -125,7 +125,7 @@ function renderFlights(flights) {
         <tr data-flight-id="${f.flight_id}">
           <td><strong>${f.flight_number}</strong><div style="font-size:0.72rem;color:#8ea1c7;">${f.flight_date || ""} ${f.callsign ? "· " + f.callsign : ""}</div></td>
           <td>${f.origin || "?"} → ${f.destination || "?"}</td>
-          <td><span class="pill pill-${f.status}">${f.status}</span></td>
+          <td><span class="pill pill-${f.status || "Unknown"}">${f.status || "Unknown"}</span></td>
           <td>${f.aircraft || "—"}</td>
           <td>${[f.departure_terminal, f.departure_gate].filter(Boolean).join(" / ") || "—"}</td>
           <td style="font-family:monospace;font-size:0.76rem;">${depStr || "—"}</td>

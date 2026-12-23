@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -71,6 +72,22 @@ class TestFlightTKGAPI(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
             html = resp.read().decode("utf-8")
             self.assertIn("Flight Tracker TKG", html)
+
+    def test_times_without_a_timezone_are_a_bad_request(self) -> None:
+        naive = "2026-12-26T06:10:00"
+        for call in (
+            lambda: self._get(f"/api/graph?valid_at={naive}"),
+            lambda: self._get(f"/api/flights?valid_at={naive}Z&known_at={naive}"),
+            lambda: self._post(
+                "/api/ingest/ticket", {"text": "Flight 6E 2045 new gate B12.", "valid_from": naive}
+            ),
+        ):
+            self._post("/api/demo/seed")
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                call()
+            with caught.exception as response:
+                self.assertEqual(response.code, 400)
+                self.assertIn("no timezone", json.loads(response.read())["error"])
 
 
 if __name__ == "__main__":

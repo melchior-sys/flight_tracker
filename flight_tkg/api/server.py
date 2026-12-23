@@ -83,6 +83,8 @@ class FlightTKGRequestHandler(BaseHTTPRequestHandler):
         try:
             with self.server.store._lock:
                 self._handle_get()
+        except ValueError as exc:  # e.g. a timestamp without a timezone
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:  # noqa: BLE001
             self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 

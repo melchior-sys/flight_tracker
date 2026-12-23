@@ -34,8 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ingest = sub.add_parser("ingest-ticket", help="Parse and ingest raw ticket or update text")
     p_ingest.add_argument("--text", help="Raw ticket or update text")
     p_ingest.add_argument("--file", help="Path to a text file containing ticket text")
-    p_ingest.add_argument("--valid-from", help="Override valid_from UTC ISO timestamp")
-    p_ingest.add_argument("--recorded-at", help="Override recorded_at UTC ISO timestamp")
+    p_ingest.add_argument("--valid-from", help="Override valid_from ISO timestamp (needs Z or an offset such as +05:30)")
+    p_ingest.add_argument("--recorded-at", help="Override recorded_at ISO timestamp (needs Z or an offset such as +05:30)")
     p_ingest.add_argument("--reference-date", help="Fallback YYYY-MM-DD date")
 
     p_dossier = sub.add_parser("dossier", help="Inspect full temporal dossier for a flight")

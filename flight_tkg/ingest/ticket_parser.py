@@ -58,6 +58,12 @@ TZ_OFFSETS = {
 TZ_PATTERN = "|".join(TZ_OFFSETS.keys())
 TIME_TOKEN = rf"\d{{1,2}}:\d{{2}}(?:\s*(?:AM|PM|hrs))?(?:\s*(?:{TZ_PATTERN}))?"
 
+# "diverted to HYD", optionally naming the terminal and gate there
+DIVERTED_TO_PLACE = (
+    r"\bdiverted\s+to\s+[A-Z]{3}"
+    r"(?:,?\s+(?:(?:Terminal|Term\.?|Gate)\s*[A-Z0-9]{1,4}|T[1-5][A-Z]?)\b)*,?"
+)
+
 AIRLINE_CODES_SORTED = sorted(AIRLINES.keys(), key=len, reverse=True)
 KNOWN_FLIGHT_RE = re.compile(
     r"\b(" + "|".join(re.escape(c) for c in AIRLINE_CODES_SORTED) + r")[\s\-]?(\d{1,4})\b",
@@ -104,11 +110,12 @@ class ParsedLeg:
     cabin_class: str | None = None
     baggage: str | None = None
     aircraft_tail: str | None = None
-    status: str | None = "Scheduled"
+    status: str | None = None
     delay_minutes: int | None = None
     delay_reason: str | None = None
     distance_km: float | None = None
     extracted_valid_from: str | None = None
+    valid_from_unresolved: bool = False  # the text states an effective time we cannot place in UTC
     timezone_flags: list[str] = field(default_factory=list)
 
     def to_snapshot(
@@ -354,11 +361,9 @@ def _extract_passengers(text: str) -> list[str]:
     return names
 
 
-def _detect_status_and_delay(
-    chunk: str, *, is_update: bool = False
-) -> tuple[str | None, int | None, str | None]:
+def _detect_status_and_delay(chunk: str) -> tuple[str | None, int | None, str | None]:
     lower = chunk.lower()
-    status: str | None = None if is_update else "Scheduled"
+    status: str | None = None
     if "cancelled" in lower or "canceled" in lower:
         status = "Cancelled"
     elif "diverted" in lower:
@@ -377,7 +382,11 @@ def _detect_status_and_delay(
         or "pushed back" in lower
     ):
         status = "Delayed"
-    elif "confirmed" in lower or "on time" in lower:
+    elif (
+        "confirmed" in lower
+        or "on time" in lower
+        or re.search(r"\bstatus\s*(?:is\b|[:\-])?\s*scheduled\b", lower)
+    ):
         status = "Scheduled"
 
     delay_mins: int | None = None
@@ -418,7 +427,7 @@ def _extract_effective_valid_from(chunk: str) -> tuple[tuple[int, int, str | Non
     patterns = [
         rf"\b(?:both\s+)?(?:true|effective|valid)\s+(?:from|since)\s+({TIME_TOKEN})",
         rf"\b(?:as\s+of|effective|starting(?:\s+at)?)\s+({TIME_TOKEN})",
-        rf"\bdiverted\s+to\s+[A-Z]{{3}}\s+at\s+({TIME_TOKEN})",
+        rf"{DIVERTED_TO_PLACE}\s+at\s+({TIME_TOKEN})",
     ]
     extracted: tuple[int, int, str | None, str] | None = None
     cleaned = chunk
@@ -429,9 +438,9 @@ def _extract_effective_valid_from(chunk: str) -> tuple[tuple[int, int, str | Non
             if times and extracted is None:
                 extracted = times[0]
             # Remove only the matched time phrase (for diversion keep "diverted to XXX")
-            if pat.startswith(r"\bdiverted"):
+            if pat.startswith(DIVERTED_TO_PLACE):
                 cleaned = re.sub(
-                    rf"(\bdiverted\s+to\s+[A-Z]{{3}})\s+at\s+{TIME_TOKEN}",
+                    rf"({DIVERTED_TO_PLACE})\s+at\s+{TIME_TOKEN}",
                     r"\1",
                     cleaned,
                     count=1,
@@ -484,12 +493,30 @@ def _split_at_diversion(chunk: str, diversion: re.Match[str]) -> tuple[str, str]
     return chunk[: diversion.start()] + " " + chunk[end:], chunk[diversion.end() : end]
 
 
+def _match_tracked_flights(
+    tracked: list[dict[str, Any]], dates: list[str], *, names_flight_date: bool
+) -> list[dict[str, Any]]:
+    """Return the tracked flights this text could mean: one is a match, several are ambiguous.
+
+    A tracked flight on a date in the text always wins. Otherwise `names_flight_date` says whether
+    the text gives the flight a date of its own, in which case it is none of the tracked ones.
+    """
+    on_stated_date = [t for t in tracked if t["flight_date"] in dates]
+    if on_stated_date or names_flight_date:
+        return on_stated_date
+    return tracked
+
+
 def parse_ticket_text(
     raw_text: str,
     reference_date: str | None = None,
-    known_flights: dict[str, dict[str, Any]] | None = None,
+    known_flights: dict[str, list[dict[str, Any]]] | None = None,
 ) -> ParsedTicket:
-    """Parse raw booking confirmation, e-ticket, or airline update text into structured legs."""
+    """Parse raw booking confirmation, e-ticket, or airline update text into structured legs.
+
+    `known_flights` maps a flight number to its tracked flights, one per date. A flight whose date
+    cannot be settled gets an AMBIGUOUS_FLIGHT_DATE warning and no leg.
+    """
     ref_dt = (
         datetime.fromisoformat(reference_date[:10])
         if reference_date
@@ -585,22 +612,6 @@ def parse_ticket_text(
                 end = next_nl
         chunk = raw_text[start:end]
 
-        # Lookup known watchlist metadata (flight_date, origin, destination) when omitted in updates
-        known_info = known_map.get(flight_number, {})
-        chunk_dates = _parse_date_strings(chunk, fallback_year)
-        if chunk_dates:
-            dep_date = chunk_dates[0]
-        elif doc_type == "flight_update" and known_info.get("flight_date"):
-            dep_date = known_info["flight_date"]
-        else:
-            dep_date = default_date
-        arr_date = chunk_dates[1] if len(chunk_dates) >= 2 else dep_date
-
-        leg_sig = (flight_number, dep_date)
-        if leg_sig in seen_leg_keys:
-            continue
-        seen_leg_keys.add(leg_sig)
-
         # 1. Extract diversion target BEFORE scanning route codes so HYD isn't mistaken for origin
         diverted_to: str | None = None
         route_chunk = chunk
@@ -610,6 +621,49 @@ def parse_ticket_text(
             route_chunk = chunk[: m_div.start()] + " " + chunk[m_div.end() :]
 
         origin, destination = _extract_route_codes(route_chunk)
+
+        # Updates and tickets without a route describe a tracked flight: work out which date's
+        chunk_dates = _parse_date_strings(chunk, fallback_year)
+        own_dates = _parse_date_strings(raw_text[match.end() : end], fallback_year)
+        known_info: dict[str, Any] = {}
+        if doc_type == "flight_update" or (not origin and not destination):
+            if doc_type == "flight_update":
+                # A date before the flight number may just be when the alert was sent
+                dates, names_flight_date = chunk_dates, bool(own_dates)
+            else:
+                dates = chunk_dates or global_dates
+                names_flight_date = bool(dates)
+            matches = _match_tracked_flights(
+                known_map.get(flight_number, []), dates, names_flight_date=names_flight_date
+            )
+            if len(matches) > 1:
+                warning = (
+                    f"AMBIGUOUS_FLIGHT_DATE: {flight_number} is tracked on "
+                    f"{', '.join(sorted(t['flight_date'] for t in matches))} and the text does not "
+                    "say which one it means; nothing was changed."
+                )
+                if warning not in parsed.warnings:
+                    parsed.warnings.append(warning)
+                continue
+            if matches:
+                known_info = matches[0]
+
+        if known_info:
+            dep_date = known_info["flight_date"]
+        elif doc_type == "flight_update" and own_dates:
+            dep_date = own_dates[0]
+        else:
+            dep_date = chunk_dates[0] if chunk_dates else default_date
+        later_dates = (
+            chunk_dates[chunk_dates.index(dep_date) + 1 :] if dep_date in chunk_dates else []
+        )
+        arr_date = later_dates[0] if later_dates else dep_date
+
+        leg_sig = (flight_number, dep_date)
+        if leg_sig in seen_leg_keys:
+            continue
+        seen_leg_keys.add(leg_sig)
+
         # On updates, only treat extracted airport codes as route if explicitly paired; inherit known airports
         if doc_type == "flight_update":
             if origin and not destination:
@@ -641,9 +695,7 @@ def parse_ticket_text(
                 tz_flags=leg_tz_flags,
             )
 
-        status, delay_mins, delay_reason = _detect_status_and_delay(
-            chunk, is_update=(doc_type == "flight_update")
-        )
+        status, delay_mins, delay_reason = _detect_status_and_delay(chunk)
 
         # 3. Extract explicitly labeled actual/estimated/scheduled departure & arrival times
         act_dep_m = re.search(
@@ -822,6 +874,9 @@ def parse_ticket_text(
                 delay_reason=delay_reason,
                 distance_km=dist,
                 extracted_valid_from=extracted_valid_from,
+                valid_from_unresolved=(
+                    eff_time_tuple is not None and extracted_valid_from is None
+                ),
                 timezone_flags=leg_tz_flags,
             )
         )

@@ -36,22 +36,24 @@ def utc_now_iso() -> str:
 
 
 def normalize_ts(ts: str | datetime) -> str:
-    """Normalize ISO strings or datetimes to canonical UTC YYYY-MM-DDTHH:MM:SSZ."""
-    if isinstance(ts, datetime):
-        dt = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-        return dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """Normalize ISO strings or datetimes to canonical UTC YYYY-MM-DDTHH:MM:SSZ.
 
-    raw = ts.strip()
-    if raw == INFINITY_TS or raw.lower() in {"inf", "infinity", "open"}:
-        return INFINITY_TS
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    dt = datetime.fromisoformat(raw)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+    Raises ValueError when no timezone is given, rather than assuming UTC.
+    """
+    if isinstance(ts, datetime):
+        dt = ts
     else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        raw = ts.strip()
+        if raw == INFINITY_TS or raw.lower() in {"inf", "infinity", "open"}:
+            return INFINITY_TS
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+    if dt.utcoffset() is None:
+        raise ValueError(
+            f"Timestamp '{ts}' has no timezone; add 'Z' or an explicit offset such as '+05:30'"
+        )
+    return dt.astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_ts(ts: str) -> datetime:

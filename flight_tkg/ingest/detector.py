@@ -15,6 +15,16 @@ from flight_tkg.models import (
     utc_now_iso,
 )
 
+# FlightSnapshot fields holding a time; each is stored under the predicate of the same name
+TIME_PREDICATES = (
+    "scheduled_departure",
+    "scheduled_arrival",
+    "estimated_departure",
+    "estimated_arrival",
+    "actual_departure",
+    "actual_arrival",
+)
+
 
 class StateChangeDetector:
     """Translates raw tickets, flight snapshots, and ADS-B transitions into bi-temporal facts."""
@@ -73,6 +83,12 @@ class StateChangeDetector:
         """Ingest one FlightSnapshot into the bi-temporal graph and report all changes."""
         recorded_at = normalize_ts(snap.recorded_at or utc_now_iso())
         valid_from = normalize_ts(snap.valid_from or recorded_at)
+        # Check every time before writing, so a bad one cannot leave a half-saved snapshot
+        times = {
+            predicate: normalize_ts(value)
+            for predicate in TIME_PREDICATES
+            if (value := getattr(snap, predicate))
+        }
 
         if episode_id is None:
             ep = self.store.record_episode(
@@ -113,6 +129,7 @@ class StateChangeDetector:
 
         changes: list[dict[str, Any]] = []
         superseded: list[dict[str, Any]] = []
+        warnings: list[str] = []
 
         def _log_superseded(edges: list[TemporalEdge]) -> None:
             for old in edges:
@@ -202,66 +219,34 @@ class StateChangeDetector:
             )
             _assert("assigned_aircraft", object_id=aircraft_id)
 
-        if snap.departure_terminal:
-            airport_prefix = snap.origin.upper() if snap.origin else "UNK"
-            term_id = f"Terminal:{airport_prefix}-{snap.departure_terminal}"
+        for predicate, kind, value, airport in (
+            ("departs_from_terminal", "Terminal", snap.departure_terminal, snap.origin),
+            ("arrives_at_terminal", "Terminal", snap.arrival_terminal, arrival_airport),
+            ("departs_from_gate", "Gate", snap.departure_gate, snap.origin),
+            ("arrives_at_gate", "Gate", snap.arrival_gate, arrival_airport),
+        ):
+            if not value:
+                continue
+            if not airport:
+                side = "departure" if predicate.startswith("departs") else "arrival"
+                warnings.append(
+                    f"AIRPORT_UNKNOWN: {kind} {value} was not saved for {flight_id} because its "
+                    f"{side} airport is not known."
+                )
+                continue
+            code = airport.upper()
+            place_id = f"{kind}:{code}-{value}"
             self.store.upsert_entity(
-                entity_id=term_id,
-                entity_type="Terminal",
-                name=f"{airport_prefix} {snap.departure_terminal}",
-                metadata={"airport": airport_prefix, "terminal": snap.departure_terminal},
+                entity_id=place_id,
+                entity_type=kind,
+                name=f"{code} {value}" if kind == "Terminal" else f"{code} Gate {value}",
+                metadata={"airport": code, kind.lower(): value},
                 created_at=recorded_at,
             )
-            _assert("departs_from_terminal", object_id=term_id)
+            _assert(predicate, object_id=place_id)
 
-        if snap.arrival_terminal:
-            airport_prefix = arrival_airport.upper() if arrival_airport else "UNK"
-            term_id = f"Terminal:{airport_prefix}-{snap.arrival_terminal}"
-            self.store.upsert_entity(
-                entity_id=term_id,
-                entity_type="Terminal",
-                name=f"{airport_prefix} {snap.arrival_terminal}",
-                metadata={"airport": airport_prefix, "terminal": snap.arrival_terminal},
-                created_at=recorded_at,
-            )
-            _assert("arrives_at_terminal", object_id=term_id)
-
-        if snap.departure_gate:
-            airport_prefix = snap.origin.upper() if snap.origin else "UNK"
-            gate_id = f"Gate:{airport_prefix}-{snap.departure_gate}"
-            self.store.upsert_entity(
-                entity_id=gate_id,
-                entity_type="Gate",
-                name=f"{airport_prefix} Gate {snap.departure_gate}",
-                metadata={"airport": airport_prefix, "gate": snap.departure_gate},
-                created_at=recorded_at,
-            )
-            _assert("departs_from_gate", object_id=gate_id)
-
-        if snap.arrival_gate:
-            airport_prefix = arrival_airport.upper() if arrival_airport else "UNK"
-            gate_id = f"Gate:{airport_prefix}-{snap.arrival_gate}"
-            self.store.upsert_entity(
-                entity_id=gate_id,
-                entity_type="Gate",
-                name=f"{airport_prefix} Gate {snap.arrival_gate}",
-                metadata={"airport": airport_prefix, "gate": snap.arrival_gate},
-                created_at=recorded_at,
-            )
-            _assert("arrives_at_gate", object_id=gate_id)
-
-        if snap.scheduled_departure:
-            _assert("scheduled_departure", value_text=normalize_ts(snap.scheduled_departure))
-        if snap.scheduled_arrival:
-            _assert("scheduled_arrival", value_text=normalize_ts(snap.scheduled_arrival))
-        if snap.estimated_departure:
-            _assert("estimated_departure", value_text=normalize_ts(snap.estimated_departure))
-        if snap.estimated_arrival:
-            _assert("estimated_arrival", value_text=normalize_ts(snap.estimated_arrival))
-        if snap.actual_departure:
-            _assert("actual_departure", value_text=normalize_ts(snap.actual_departure))
-        if snap.actual_arrival:
-            _assert("actual_arrival", value_text=normalize_ts(snap.actual_arrival))
+        for predicate, value in times.items():
+            _assert(predicate, value_text=value)
         if snap.delay_reason:
             _assert("delay_reason", value_text=snap.delay_reason)
         if snap.seat:
@@ -276,6 +261,7 @@ class StateChangeDetector:
             "flight_id": flight_id,
             "changes": changes,
             "superseded": superseded,
+            "warnings": warnings,
         }
 
     def ingest_ticket_text(
@@ -290,13 +276,23 @@ class StateChangeDetector:
         """Parse raw ticket or airline update text and ingest every entity, leg, and connection."""
         rec_ts = normalize_ts(recorded_at or utc_now_iso())
         val_ts = normalize_ts(valid_from or rec_ts)
-        known_flights = {
-            w["flight_number"].replace(" ", "").upper(): w
-            for w in self.store.list_watchlist(active_only=True)
-        }
+        known_flights: dict[str, list[dict[str, Any]]] = {}
+        for w in self.store.list_watchlist(active_only=True):
+            known_flights.setdefault(w["flight_number"].replace(" ", "").upper(), []).append(w)
         parsed: ParsedTicket = parse_ticket_text(
             raw_text, reference_date=reference_date, known_flights=known_flights
         )
+
+        warnings = list(parsed.warnings)
+        # An effective time we cannot place is not the same as none given: never use recorded_at
+        undatable_legs = [
+            leg for leg in parsed.legs if leg.valid_from_unresolved and valid_from is None
+        ]
+        for leg in undatable_legs:
+            warnings.append(
+                f"VALID_FROM_UNRESOLVED: the text says when this took effect for "
+                f"{leg.flight_number}, but the timezone is unknown; nothing was changed."
+            )
 
         ep = self.store.record_episode(
             source=source,
@@ -307,6 +303,7 @@ class StateChangeDetector:
                 "pnr": parsed.pnr,
                 "legs_detected": len(parsed.legs),
                 "timezone_flags": parsed.timezone_flags,
+                "warnings": list(warnings),
             },
         )
 
@@ -356,6 +353,8 @@ class StateChangeDetector:
         ingested_flights: list[dict[str, Any]] = []
         flight_ids: list[str] = []
         for leg_idx, leg in enumerate(parsed.legs):
+            if leg in undatable_legs:
+                continue
             leg_valid_from = (
                 normalize_ts(valid_from)
                 if valid_from
@@ -368,11 +367,10 @@ class StateChangeDetector:
                 raw_text=raw_text,
                 pnr=parsed.pnr,
             )
-            # Resolve existing watched flight metadata when an update omits origin/destination/date
+            # Fill in the airports of the tracked flight on this date when the text omits them
             if parsed.document_type == "flight_update" or (not snap.origin and not snap.destination):
-                for w in self.store.list_watchlist(active_only=True):
-                    if w["flight_number"].replace(" ", "").upper() == leg.flight_number:
-                        snap.flight_date = w["flight_date"]
+                for w in known_flights.get(leg.flight_number, []):
+                    if w["flight_date"] == leg.flight_date:
                         if not snap.origin and w.get("origin"):
                             snap.origin = w["origin"]
                         if not snap.destination and w.get("destination"):
@@ -383,6 +381,7 @@ class StateChangeDetector:
             fid = res["flight_id"]
             flight_ids.append(fid)
             ingested_flights.append(res)
+            warnings.extend(res["warnings"])
 
             if booking_id:
                 self.store.assert_fact(
@@ -415,7 +414,7 @@ class StateChangeDetector:
             "booking_id": booking_id,
             "flights": ingested_flights,
             "timezone_flags": parsed.timezone_flags,
-            "warnings": parsed.warnings,
+            "warnings": warnings,
         }
 
     def ingest_telemetry(self, point: TelemetryPoint) -> dict[str, Any]:

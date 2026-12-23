@@ -127,7 +127,7 @@ class TemporalFlightAnalytics:
                     "origin": origin,
                     "destination": destination,
                     "distance_km": f.metadata.get("distance_km"),
-                    "status": facts.get("has_status", "Scheduled"),
+                    "status": facts.get("has_status"),
                     "aircraft": (
                         facts["assigned_aircraft"].replace("Aircraft:", "")
                         if "assigned_aircraft" in facts
