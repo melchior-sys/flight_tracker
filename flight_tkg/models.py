@@ -26,7 +26,6 @@ EXCLUSIVE_PREDICATES: frozenset[str] = frozenset(
         "actual_arrival",
         "has_seat",
         "diverted_to",
-        "delay_minutes",
         "delay_reason",
     }
 )
@@ -137,7 +136,6 @@ class FlightSnapshot:
     actual_departure: str | None = None
     actual_arrival: str | None = None
     diverted_to: str | None = None
-    delay_minutes: int | None = None
     delay_reason: str | None = None
     seat: str | None = None
     cabin_class: str | None = None

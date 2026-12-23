@@ -95,8 +95,11 @@ class TestFiveAlertVariants(unittest.TestCase):
         self.assertEqual(tail[0].valid_from, "2026-12-26T03:45:00Z")
 
         # Must NOT corrupt AI509's 11:30 IST (06:00Z) departure with 09:15 IST!
-        dep = self.store.query_current("Flight:AI509-2026-12-26", "estimated_departure")
+        dep = self.store.query_current("Flight:AI509-2026-12-26", "scheduled_departure")
         self.assertEqual(dep[0].value_text, "2026-12-26T06:00:00Z")
+        self.assertEqual(
+            self.store.query_current("Flight:AI509-2026-12-26", "estimated_departure"), []
+        )
 
     def test_alert_d_unknown_timezone_is_flagged_never_assumed_utc(self) -> None:
         txt = "Flight XX 999 departing 14:20 arriving 16:40, delayed 30 mins starting 13:00."

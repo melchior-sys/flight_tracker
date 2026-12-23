@@ -303,50 +303,10 @@ class BiTemporalGraphStore:
             if same_target and only.valid_from <= v_from and only.valid_to >= v_to:
                 return {"changed": False, "edge": only, "superseded_edges": []}
 
-        superseded_edges: list[TemporalEdge] = []
         for old in overlapping:
-            # Close old record's transaction time without deleting or mutating its valid interval
-            self._conn.execute(
-                "UPDATE temporal_edges SET superseded_at = ? WHERE id = ?",
-                (rec_at, old.id),
+            self._supersede_edge(
+                old, cut_from=v_from, cut_to=v_to, recorded_at=rec_at, episode_id=episode_id
             )
-            superseded_edges.append(old)
-
-            # Left remnant: preserve [old.valid_from, v_from) in current knowledge
-            if old.valid_from < v_from:
-                remnant_meta = dict(old.metadata)
-                remnant_meta["closed_by_episode"] = episode_id
-                self._insert_edge(
-                    subject_id=old.subject_id,
-                    predicate=old.predicate,
-                    object_id=old.object_id,
-                    value_text=old.value_text,
-                    valid_from=old.valid_from,
-                    valid_to=v_from,
-                    recorded_at=rec_at,
-                    superseded_at=INFINITY_TS,
-                    episode_id=old.episode_id,
-                    confidence=old.confidence,
-                    metadata=remnant_meta,
-                )
-
-            # Right remnant (if inserting a bounded retroactive interval inside an existing wider one)
-            if v_to < old.valid_to:
-                remnant_meta = dict(old.metadata)
-                remnant_meta["split_by_episode"] = episode_id
-                self._insert_edge(
-                    subject_id=old.subject_id,
-                    predicate=old.predicate,
-                    object_id=old.object_id,
-                    value_text=old.value_text,
-                    valid_from=v_to,
-                    valid_to=old.valid_to,
-                    recorded_at=rec_at,
-                    superseded_at=INFINITY_TS,
-                    episode_id=old.episode_id,
-                    confidence=old.confidence,
-                    metadata=remnant_meta,
-                )
 
         new_edge = self._insert_edge(
             subject_id=subject_id,
@@ -365,8 +325,82 @@ class BiTemporalGraphStore:
         return {
             "changed": True,
             "edge": new_edge,
-            "superseded_edges": superseded_edges,
+            "superseded_edges": overlapping,
         }
+
+    def close_fact(
+        self,
+        edge: TemporalEdge,
+        episode_id: str,
+        *,
+        valid_to: str,
+        recorded_at: str | None = None,
+    ) -> bool:
+        """End a currently believed fact at `valid_to` without asserting a replacement value.
+
+        Follows the same non-destructive rule as `assert_fact`: the old belief row is superseded
+        and `[edge.valid_from, valid_to)` is re-recorded. Returns False if nothing needed closing.
+        """
+        v_to = normalize_ts(valid_to)
+        if edge.superseded_at != INFINITY_TS or edge.valid_to <= v_to:
+            return False
+        self._supersede_edge(
+            edge,
+            cut_from=v_to,
+            cut_to=INFINITY_TS,
+            recorded_at=normalize_ts(recorded_at or utc_now_iso()),
+            episode_id=episode_id,
+        )
+        self._conn.commit()
+        return True
+
+    def _supersede_edge(
+        self,
+        old: TemporalEdge,
+        *,
+        cut_from: str,
+        cut_to: str,
+        recorded_at: str,
+        episode_id: str,
+    ) -> None:
+        """Stop believing `old` at `recorded_at`, keeping the parts of it outside `[cut_from, cut_to)`."""
+        # Close old record's transaction time without deleting or mutating its valid interval
+        self._conn.execute(
+            "UPDATE temporal_edges SET superseded_at = ? WHERE id = ?",
+            (recorded_at, old.id),
+        )
+
+        # Left remnant: preserve [old.valid_from, cut_from) in current knowledge
+        if old.valid_from < cut_from:
+            self._insert_edge(
+                subject_id=old.subject_id,
+                predicate=old.predicate,
+                object_id=old.object_id,
+                value_text=old.value_text,
+                valid_from=old.valid_from,
+                valid_to=cut_from,
+                recorded_at=recorded_at,
+                superseded_at=INFINITY_TS,
+                episode_id=old.episode_id,
+                confidence=old.confidence,
+                metadata={**old.metadata, "closed_by_episode": episode_id},
+            )
+
+        # Right remnant (if a bounded retroactive interval falls inside an existing wider one)
+        if cut_to < old.valid_to:
+            self._insert_edge(
+                subject_id=old.subject_id,
+                predicate=old.predicate,
+                object_id=old.object_id,
+                value_text=old.value_text,
+                valid_from=cut_to,
+                valid_to=old.valid_to,
+                recorded_at=recorded_at,
+                superseded_at=INFINITY_TS,
+                episode_id=old.episode_id,
+                confidence=old.confidence,
+                metadata={**old.metadata, "split_by_episode": episode_id},
+            )
 
     def _insert_edge(
         self,
